@@ -1,6 +1,5 @@
 """Run detection, queue state tracking, annotation and event export."""
 import argparse
-import csv
 import json
 import random
 import shutil
@@ -9,21 +8,20 @@ import time
 from types import SimpleNamespace
 from collections import defaultdict, deque
 from pathlib import Path
-from math import hypot
+from math import hypot, isfinite
 from typing import Any
 import cv2
 import numpy as np
 from .annotator import Annotator
-from .config_loader import load_config
+from .config_loader import load_config, validate_rois
 from .counter import FirstComeCounter
 from .detector_tracker import DetectorTracker
-from .event_logger import write_outputs, write_summary_chart
+from .event_logger import read_csv, write_csv, write_outputs, write_summary_chart
+from .geometry import as_polygons as staff_zone_polygons
+from .geometry import box_iou, inside
 from .identity_recovery import IdentityRecovery, StaffRegistry
 from .state_machine import State, VisitMachine
-
-def inside(point: tuple[float, float], polygon: list[list[int]]) -> bool:
-    """Check a point against a polygon with OpenCV's point-in-polygon test."""
-    return cv2.pointPolygonTest(np.asarray(polygon, dtype=np.int32), point, False) >= 0
+from .tracks_cache import load_tracks_cache
 
 def in_exit_region(point: tuple[float, float], polygon: list[list[int]], margin: float) -> bool:
     """Treat an optional outside band as still within the queue for exit debounce."""
@@ -44,10 +42,8 @@ def close_lost_visit(machine: VisitMachine, visit: Any, now: float, point: tuple
                      anchor: tuple[float, float] | None = None, radius: float = 0.0,
                      allow_inferred_serve: bool = False, minimum_dwell: float = 1.8,
                      maximum_speed: float = 25.0) -> bool:
-    """Close an identity-split visit as served when its last foot point is at the desk."""
+    """Keep a missing visit open for recovery if it was last seen at the desk."""
     inferred = within_service_margin(point, rois, margin) or (anchor is not None and hypot(point[0]-anchor[0], point[1]-anchor[1]) <= 2*radius)
-    dwell_qualified = service_dwell_qualified(float(getattr(visit, "service_dwell_seconds", 0.0)),
-        float(getattr(visit, "service_average_speed_px_s", float("inf")) or float("inf")), minimum_dwell, maximum_speed)
     if inferred:
         machine.touch_service(visit.track_id, now)
         # Keep the visit open through identity recovery; the counter-order rule
@@ -55,25 +51,6 @@ def close_lost_visit(machine: VisitMachine, visit: Any, now: float, point: tuple
     else:
         machine.close_missing(visit, now, service_inferred=False)
     return inferred
-
-def load_tracks_cache(path: str | Path) -> list[dict[str, Any]]:
-    """Read and validate frame-indexed detections saved by ``--save-tracks``."""
-    source = Path(path)
-    payload = json.loads(source.read_text(encoding="utf-8"))
-    frames = payload.get("frames") if isinstance(payload, dict) else None
-    if not isinstance(frames, list):
-        raise ValueError(f"Track cache {source} must contain a frames list.")
-    for index, frame in enumerate(frames):
-        if frame.get("frame_index") != index or not isinstance(frame.get("tracks"), list):
-            raise ValueError(f"Invalid track cache frame at index {index}.")
-    return frames
-
-def write_csv(path: Path, fieldnames: list[str], rows: list[dict[str, Any]]) -> None:
-    """Write a deterministic CSV diagnostic or review table."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8", newline="") as file:
-        writer = csv.DictWriter(file, fieldnames=fieldnames)
-        writer.writeheader(); writer.writerows(rows)
 
 def pending_episode_rows(visits: dict[str, Any], timeline: list[dict[str, Any]], config: dict[str, Any]) -> list[dict[str, Any]]:
     """Summarize every pending interval and flag low-motion/near-edge cases."""
@@ -152,10 +129,10 @@ def write_ground_truth_template(path: Path, track_intervals: dict[int, list[floa
     """Create editable labels for every track that joined or entered pending."""
     if path.exists():
         return
-    rows = [{"track_id": tid, "start_time": interval[0], "end_time": interval[1], "person_label": "",
+    rows = [{"track_id": tid, "start_time": interval[0], "end_time": interval[1], "service_start_time": "", "person_label": "",
              "really_joined": "", "really_served": "", "really_left": ""}
             for tid, interval in sorted(track_intervals.items())]
-    write_csv(path, ["track_id", "start_time", "end_time", "person_label", "really_joined", "really_served", "really_left"], rows)
+    write_csv(path, ["track_id", "start_time", "end_time", "service_start_time", "person_label", "really_joined", "really_served", "really_left"], rows)
 
 def create_review_material(video_path: Path, output: Path, fps: float, frame_count: int, transitions: list[dict[str, Any]]) -> None:
     """Save a 2-second annotated frame series, its contact sheet, and first service clip."""
@@ -407,15 +384,6 @@ def torso_signature(frame: Any, box: list[int] | tuple[int, ...]) -> np.ndarray 
     cv2.normalize(hist, hist)
     return hist
 
-def box_iou(first: list[int] | tuple[int, ...], second: list[int] | tuple[int, ...]) -> float:
-    """Intersection over union for xyxy boxes."""
-    x1, y1 = max(first[0], second[0]), max(first[1], second[1])
-    x2, y2 = min(first[2], second[2]), min(first[3], second[3])
-    intersection = max(0, x2 - x1) * max(0, y2 - y1)
-    area_a = max(0, first[2] - first[0]) * max(0, first[3] - first[1])
-    area_b = max(0, second[2] - second[0]) * max(0, second[3] - second[1])
-    return intersection / max(1, area_a + area_b - intersection)
-
 def overlapping_track_ids(detections: list[dict[str, Any]], threshold: float) -> set[int]:
     """Return both IDs for each pair whose boxes overlap above the ambiguity limit."""
     ambiguous: set[int] = set()
@@ -452,14 +420,6 @@ def merge_duplicate_detections(detections: list[dict[str, Any]], threshold: floa
 def in_expanded_polygon(point: tuple[float, float], polygon: list[list[int]], margin: float) -> bool:
     """Return true inside a polygon or within a pixel margin outside it."""
     return bool(polygon) and signed_roi_distance(point, polygon) <= margin
-
-def staff_zone_polygons(value: list[Any]) -> list[list[list[float]]]:
-    """Accept either one polygon or a list of disjoint staff polygons."""
-    if not value:
-        return []
-    if len(value) >= 3 and isinstance(value[0], (list, tuple)) and len(value[0]) == 2 and all(isinstance(v, (int, float)) for v in value[0]):
-        return [value]
-    return list(value)
 
 def staff_zone_contains(box: list[int], foot: tuple[float, float], polygon: list[Any], margin: float) -> bool:
     """Staff zone membership uses either the tracked foot or box-bottom center."""
@@ -553,6 +513,35 @@ class DirectServiceRegistry:
     def brief(self) -> list[dict[str, Any]]:
         return [item for item in self.records if item["served_time"] is None and item["closed"]]
 
+def finalize_annotated_video(path: Path, codec: str) -> str:
+    """Prefer H.264 when the installed video tools can encode it."""
+    ffmpeg = shutil.which("ffmpeg")
+    if codec == "mp4v" and ffmpeg:
+        temporary = path.with_suffix(".h264.tmp.mp4")
+        command = [ffmpeg, "-y", "-i", str(path), "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                   "-crf", "23", "-movflags", "+faststart", str(temporary)]
+        try:
+            subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            temporary.replace(path)
+            codec = "h264"
+        except subprocess.CalledProcessError:
+            temporary.unlink(missing_ok=True)
+            print("FFmpeg could not encode H.264. Using the original mp4v video.")
+
+    ffprobe = shutil.which("ffprobe")
+    if ffprobe:
+        command = [ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries",
+                   "stream=codec_name,width,height,r_frame_rate,pix_fmt", "-show_entries",
+                   "format=size", "-of", "json", str(path)]
+        probe = subprocess.run(command, check=True, capture_output=True, text=True)
+        streams = json.loads(probe.stdout).get("streams", [])
+        if not streams:
+            raise RuntimeError(f"No video stream found in {path}.")
+        codec = streams[0]["codec_name"]
+        print(f"ffprobe: {probe.stdout.strip()}")
+    return codec
+
+
 def run(config_path: str, video_path: str, save_tracks: bool = False, load_tracks: bool = False,
         config_overrides: dict[str, Any] | None = None, render_video: bool = True,
         write_artifacts: bool = True) -> dict[str, Any]:
@@ -569,33 +558,36 @@ def run(config_path: str, video_path: str, save_tracks: bool = False, load_track
     random.seed(config["seed"]); np.random.seed(config["seed"])
     capture = cv2.VideoCapture(str(video))
     if not capture.isOpened():
+        capture.release()
         raise ValueError(f"Cannot open video: {video}. Check that the file is a valid video.")
     fps = float(capture.get(cv2.CAP_PROP_FPS))
     width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH)); height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
     source_frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
-    if fps <= 0 or width <= 0 or height <= 0:
-        capture.release(); raise ValueError("Video has invalid FPS or frame size.")
     try:
-        config = load_config(config_path, (width, height))
-        if config_overrides:
-            config.update(config_overrides)
-        cache_path = Path(config["output_dir"]) / "tracks_cache.json"
+        if not isfinite(fps) or min(fps, width, height) <= 0:
+            raise ValueError("Video has invalid FPS or frame size.")
+        validate_rois(config, (width, height))
+        output = Path(config["output_dir"])
+        cache_path = output / "tracks_cache.json"
         cached_frames = load_tracks_cache(cache_path) if load_tracks else None
         detector = None if load_tracks else DetectorTracker(config)
+        output.mkdir(parents=True, exist_ok=True)
+        annotated_path = output / "annotated.mp4"
+        writer = None
+        writer_codec = "not written"
+        if render_video:
+            for codec in ("avc1", "H264", "mp4v"):
+                candidate = cv2.VideoWriter(str(annotated_path), cv2.VideoWriter_fourcc(*codec), fps, (width, height))
+                if candidate.isOpened():
+                    writer = candidate
+                    writer_codec = "mp4v" if codec == "mp4v" else "h264"
+                    break
+                candidate.release()
+            if writer is None:
+                raise RuntimeError(f"Could not open video writer for {annotated_path}.")
     except Exception:
-        capture.release(); raise
-    output = Path(config["output_dir"]); output.mkdir(parents=True, exist_ok=True)
-    writer = None
-    writer_codec = "not written"
-    if render_video:
-        for codec in ("avc1", "H264"):
-            candidate = cv2.VideoWriter(str(output / "annotated.mp4"), cv2.VideoWriter_fourcc(*codec), fps, (width, height))
-            if candidate.isOpened():
-                writer = candidate; writer_codec = f"{codec}/H.264"; break
-            candidate.release()
-        if writer is None:
-            writer = cv2.VideoWriter(str(output / "annotated.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height))
-            writer_codec = "mp4v fallback (H.264 encoder unavailable)"
+        capture.release()
+        raise
     cache_tmp = cache_path.with_suffix(".json.tmp")
     cache_file = cache_tmp.open("w", encoding="utf-8") if save_tracks else None
     if cache_file:
@@ -658,11 +650,9 @@ def run(config_path: str, video_path: str, save_tracks: bool = False, load_track
             if load_tracks:
                 if frame_index >= len(cached_frames): break
                 cache_record = cached_frames[frame_index]
-                if render_video:
-                    ok, frame = capture.read()
-                    if not ok: break
-                else:
-                    frame = None
+                ok, frame = capture.read()
+                if not ok:
+                    raise ValueError(f"Video {video} ended at frame {frame_index}, but the track cache contains {len(cached_frames)} frames.")
                 detections = [{**track, "foot": tuple(track.get("foot", ((track["box"][0] + track["box"][2]) / 2, track["box"][3])))} for track in cache_record["tracks"]]
             else:
                 ok, frame = capture.read()
@@ -1310,6 +1300,8 @@ def run(config_path: str, video_path: str, save_tracks: bool = False, load_track
                     served_tag_labels={tid: "SERVED" for tid, visit in machine.active.items() if visit.state == State.AT_SERVICE_POINT},
                     counter_markers=counter_markers))
             frame_index += 1
+        if frame_index == 0:
+            raise ValueError(f"No frames were decoded from {video}.")
         cache_complete = True
     finally:
         capture.release()
@@ -1320,26 +1312,10 @@ def run(config_path: str, video_path: str, save_tracks: bool = False, load_track
             cache_file.close()
             if cache_complete:
                 cache_tmp.replace(cache_path)
+            else:
+                cache_tmp.unlink(missing_ok=True)
     if render_video:
-        probe_args = [shutil.which("ffprobe"), "-v", "error", "-select_streams", "v:0", "-show_entries",
-            "stream=codec_name,width,height,r_frame_rate,pix_fmt", "-show_entries", "format=size", "-of", "json",
-            str(output / "annotated.mp4")]
-        probe = subprocess.run(probe_args, check=True, capture_output=True, text=True)
-        probe_data = json.loads(probe.stdout)
-        codec = probe_data["streams"][0]["codec_name"]
-        if codec.lower() != "h264":
-            temporary_h264 = output / "annotated.h264.tmp.mp4"
-            command = [shutil.which("ffmpeg"), "-y", "-i", str(output / "annotated.mp4"), "-c:v", "libx264",
-                       "-pix_fmt", "yuv420p", "-crf", "23", "-movflags", "+faststart", str(temporary_h264)]
-            subprocess.run(command, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-            temporary_h264.replace(output / "annotated.mp4")
-            probe = subprocess.run(probe_args, check=True, capture_output=True, text=True)
-            probe_data = json.loads(probe.stdout)
-            codec = probe_data["streams"][0]["codec_name"]
-        if codec.lower() != "h264":
-            raise RuntimeError(f"H.264 verification failed after ffmpeg conversion: {codec}")
-        writer_codec = "H.264 verified by ffprobe"
-        print(f"ffprobe: {probe.stdout.strip()}")
+        writer_codec = finalize_annotated_video(annotated_path, writer_codec)
     duration = max(0.0, (frame_index - 1) / fps)
     for visit in machine.visits.values():
         if visit.state == State.REACHED_SERVICE_BRIEF:
@@ -1395,7 +1371,7 @@ def run(config_path: str, video_path: str, save_tracks: bool = False, load_track
                         "direct_0001": 63.35173105497771}
     truth_path = Path(config["ground_truth_path"])
     truth_labels = {str(item.get("visit_id")): item.get("person_label", "")
-                    for item in csv.DictReader(truth_path.open(encoding="utf-8"))} if truth_path.is_file() else {}
+                    for item in read_csv(truth_path)} if truth_path.is_file() else {}
     review_rows = []
     for row in rows:
         track_ids = [int(row["track_id"]), *[int(value) for value in row.get("previous_track_ids", [])]]
@@ -1619,11 +1595,11 @@ def run(config_path: str, video_path: str, save_tracks: bool = False, load_track
     print("Track-lost visits:", [row["visit_id"] for row in rows if row["event_outcome"] == "TRACK_LOST"])
     print("Service inferred after track loss:", [(row["visit_id"], row["track_id"]) for row in rows if row.get("service_inferred")])
     if write_artifacts:
-        anchor_rows = list(csv.DictReader((output / "diagnostics" / "anchor_service_dwell.csv").open(encoding="utf-8")))
+        anchor_rows = read_csv(output / "diagnostics" / "anchor_service_dwell.csv")
         print("Anchor dwell for every track within 2x service_radius_px (time, avg speed, outcome):")
         for item in anchor_rows:
             print(f"  track {item['track_id']} chain={item['track_chain']} near={float(item['seconds_within_2x_radius']):.2f}s in_radius={float(item['seconds_within_service_radius']):.2f}s avg_speed={float(item['average_speed_within_2x_radius_px_s']):.1f}px/s outcome={item['event_outcome']}")
-        audit_rows = list(csv.DictReader((output / "diagnostics" / "service_event_audit.csv").open(encoding="utf-8")))
+        audit_rows = read_csv(output / "diagnostics" / "service_event_audit.csv")
         print("Served/brief/abandoned event audit (visit, dwell, speed, type, id chain, prior event, duplicate flag):")
         for item in audit_rows:
             print(f"  {item['visit_id']} {item['outcome']} dwell={item['dwell_seconds']} speed={item['average_speed_px_s']} type={item['visit_type']} tracks=[{item['track_chain']}] prior={item['previous_counted_event_within_8s_100px']} suspected_duplicate={item['suspected_duplicate']}")
@@ -1632,9 +1608,8 @@ def run(config_path: str, video_path: str, save_tracks: bool = False, load_track
             if points:
                 first_point, last_point = points[0], points[-1]
                 print(f"Staff-zone check ID {tid}: {first_point['time']:.2f}- {last_point['time']:.2f}s first=({first_point['x']:.1f},{first_point['y']:.1f}) last=({last_point['x']:.1f},{last_point['y']:.1f}) ever_inside_or_margin={any(p['in_staff_zone_or_margin'] for p in points)} classified_staff={tid in staff.staff_ids}")
-        pairs = list(csv.DictReader((output / "diagnostics" / "nearby_identity_pairs.csv").open(encoding="utf-8")))
+        pairs = read_csv(output / "diagnostics" / "nearby_identity_pairs.csv")
         print("Nearby short-gap ID pairs (possible duplicates; distance/time heuristic only):", [(item["previous_track_id"], item["new_track_id"], round(float(item["gap_seconds"]), 2), round(float(item["distance_px"]), 1)) for item in pairs])
-        print("Visit 0006 effect: inspect its actual service event and the staff overlap in service_event_audit.csv / staff_163_197_positions.csv; staff IDs are excluded from direct and served rows.")
     print(f"Processing time: {time.perf_counter() - started:.2f}s; output: {output.resolve()}")
     return summary
 
@@ -1643,11 +1618,12 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Queue abandonment detection")
     parser.add_argument("--config", default="config/config.yaml")
     parser.add_argument("--video", default=None)
-    parser.add_argument("--save-tracks", action="store_true", help="save every frame's detections to output/tracks_cache.json")
-    parser.add_argument("--load-tracks", action="store_true", help="skip YOLO and replay output/tracks_cache.json")
-    parser.add_argument("--no-video-output", action="store_true", help="skip rendering during cached parameter sweeps")
+    cache_args = parser.add_mutually_exclusive_group()
+    cache_args.add_argument("--save-tracks", action="store_true", help="save detections to tracks_cache.json in the run output directory")
+    cache_args.add_argument("--load-tracks", action="store_true", help="skip YOLO and replay saved detections")
+    parser.add_argument("--no-video-output", action="store_true", help="skip rendering in the standard pipeline")
     parser.add_argument("--strict-service", action="store_true", help="use locked-staff, single-counter, observed-dwell replay")
-    parser.add_argument("--output-dir", default=None, help="override output directory (strict replay only)")
+    parser.add_argument("--output-dir", help="override the directory for generated artifacts")
     args = parser.parse_args()
     try:
         config = load_config(args.config)
@@ -1655,11 +1631,14 @@ def main() -> None:
         if args.strict_service:
             if not args.load_tracks:
                 parser.error("--strict-service requires --load-tracks; YOLO inference is not used")
+            if args.no_video_output:
+                parser.error("--no-video-output is only available in the standard pipeline")
             from .fixed_replay import replay as strict_replay
             strict_replay(args.config, video, args.output_dir)
             return
         run(args.config, video, save_tracks=args.save_tracks,
-            load_tracks=args.load_tracks, render_video=not args.no_video_output)
+            load_tracks=args.load_tracks, config_overrides={"output_dir": args.output_dir} if args.output_dir else None,
+            render_video=not args.no_video_output)
     except Exception as exc:
         parser.exit(2, f"Startup or processing error: {exc}\n")
 

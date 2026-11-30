@@ -1,6 +1,8 @@
 # Decision log
 
-## Strict service replay (2026-10-26)
+## Initial strict service replay, 26 October 2026
+
+These notes describe that implementation round. The latest measured rows and configuration limits are recorded in [RESULTS.md](RESULTS.md).
 
 - Keep baseline queue visit IDs and queue-entry times, then replay only service/staff decisions against cached detections. This preserves assignment behavior while isolating the final strict service pass.
 - Lock one seated staff identity from the tight `staff_roi` after `staff_lock_sec=2.0` of low motion. For this clip the identity is track ID 1. Prevent known queue and DONE tracks from becoming staff; keep only a bounded ghost marker during occlusion.
@@ -16,7 +18,7 @@
 
 The original assignment state machine, queue membership logic, and default `main.py` workflow remain present. The strict implementation is exposed through `main.py --load-tracks --strict-service`; baseline bugs and their causes are recorded in `docs/SERVICE_ROOT_CAUSE.md`.
 
-## Final service correction (2026-10-26)
+## Observed-dwell correction, 26 October 2026
 
 - Diagnosed the five previous PASS_THROUGH rows from the per-frame trace. The previous run was blocked mainly by a lingering counter lock for V2/V3 and by the too-narrow service polygon for V2/V3/V4/V6/V8; speed flicker was also present for V8. See `service_block_trace_before.csv` and its summary.
 - Expanded the service polygon to the observed stationary foot positions, enabled median-smoothed foot points/speed, and allowed up to 0.5 seconds of invalid samples without resetting stopped dwell. Kept the configured two-second observed dwell requirement and prohibited walking service.

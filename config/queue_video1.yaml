@@ -32,7 +32,7 @@ reassociate_distance_px: 80.0 # maximum recovered position distance
 frame_edge_margin_px: 30 # frame-edge band for likely departures
 trajectory_smoothing_window: 5 # recent foot points in moving average
 evaluation_tolerance_seconds: 3.0 # ground-truth event matching tolerance
-ground_truth_path: data/ground_truth.csv # manual annotation template
+ground_truth_path: output/queue_video1/ground_truth.csv # editable template for this clip
 alert_seconds: 2.0 # visible alert duration
 font_scale: 0.55 # overlay text size
 line_thickness: 2 # annotation line width

@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import argparse
-import csv
 import json
 from collections import defaultdict, deque
 from dataclasses import dataclass, field
@@ -13,8 +12,11 @@ from typing import Any
 import cv2
 import numpy as np
 
-from .config_loader import load_config
-from .main import load_tracks_cache
+from .config_loader import load_config, validate_rois
+from .event_logger import read_csv, write_csv
+from .geometry import box_iou as _box_iou
+from .geometry import inside as _inside
+from .tracks_cache import load_tracks_cache
 
 
 @dataclass
@@ -175,11 +177,6 @@ class StaffLock:
         return self.locked and self.staff_track_id is not None
 
 
-def _inside(point: tuple[float, float], polygon: list[list[int]]) -> bool:
-    """Return whether a foot point lies on or inside a polygon."""
-    return cv2.pointPolygonTest(np.asarray(polygon, dtype=np.int32), point, False) >= 0
-
-
 def _speed(samples: deque[tuple[float, float, float]], now: float, window: float) -> float:
     """Return the median foot speed measured over the recent configured window."""
     points = [sample for sample in samples if now-sample[0] <= window]
@@ -202,17 +199,6 @@ def _appearance_signature(frame: np.ndarray, box: list[int]) -> np.ndarray | Non
     hist = cv2.calcHist([hsv], [0, 1], mask, [18, 4], [0, 180, 0, 256]).astype("float32").ravel()
     norm = float(np.linalg.norm(hist))
     return hist / norm if norm else None
-
-
-def _box_iou(first: list[int], second: list[int]) -> float:
-    """Compute intersection over union for two xyxy boxes."""
-    x1, y1 = max(first[0], second[0]), max(first[1], second[1])
-    x2, y2 = min(first[2], second[2]), min(first[3], second[3])
-    intersection = max(0, x2 - x1) * max(0, y2 - y1)
-    area1 = max(0, first[2] - first[0]) * max(0, first[3] - first[1])
-    area2 = max(0, second[2] - second[0]) * max(0, second[3] - second[1])
-    union = area1 + area2 - intersection
-    return intersection / union if union else 0.0
 
 
 def _counter_can_acquire(occupant: str | None, is_head: bool, foot_inside: bool) -> bool:
@@ -330,35 +316,40 @@ def _save_service_debug_frame(
     cv2.imwrite(str(output_dir / filename), vis)
 
 
-def _write_csv(path: Path, rows: list[dict[str, Any]], fields: list[str]) -> None:
-    """Write a fixed-schema CSV file."""
-    with path.open("w", newline="", encoding="utf-8") as stream:
-        writer = csv.DictWriter(stream, fieldnames=fields, extrasaction="ignore")
-        writer.writeheader()
-        writer.writerows(rows)
-
-
 def replay(config_path: str, video_path: str, output_dir: str | None = None) -> dict[str, Any]:
     """Replay cached detections, enforce one server, and save fixed artifacts."""
     config = load_config(config_path)
+    if "staff_roi" not in config:
+        raise ValueError("Strict replay requires a staff_roi or a single staff_zone in the first queue ROI.")
     video = Path(video_path)
     if not video.is_file():
         raise ValueError(f"Video not found: {video}")
     output = Path(output_dir or config["output_dir"])
-    output.mkdir(parents=True, exist_ok=True)
     frames = load_tracks_cache(Path(config["output_dir"]) / "tracks_cache.json")
     capture = cv2.VideoCapture(str(video))
-    fps = float(capture.get(cv2.CAP_PROP_FPS)); width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH)); height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    if not capture.isOpened() or fps <= 0:
-        raise ValueError(f"Cannot read video metadata from {video}")
-    writer = cv2.VideoWriter(str(output/"annotated_fixed.mp4"), cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height))
+    try:
+        fps = float(capture.get(cv2.CAP_PROP_FPS))
+        width = int(capture.get(cv2.CAP_PROP_FRAME_WIDTH))
+        height = int(capture.get(cv2.CAP_PROP_FRAME_HEIGHT))
+        if not capture.isOpened() or not isfinite(fps) or min(fps, width, height) <= 0:
+            raise ValueError(f"Cannot read video metadata from {video}")
+        validate_rois(config, (width, height))
+        output.mkdir(parents=True, exist_ok=True)
+        annotated_path = output / "annotated_fixed.mp4"
+        writer = cv2.VideoWriter(str(annotated_path), cv2.VideoWriter_fourcc(*"mp4v"), fps, (width, height))
+        if not writer.isOpened():
+            writer.release()
+            raise RuntimeError(f"Could not open video writer for {annotated_path}.")
+    except Exception:
+        capture.release()
+        raise
     rois = config["queue_rois"]
     staff_lock = StaffLock(config, fps)
     track_visits: dict[int, FixedVisit] = {}
     visits: list[FixedVisit] = []
     # ---- Load baseline visits (QUEUE type only; DIRECT becomes QUEUE) ----
     baseline_path = Path(config["output_dir"]) / "events.csv"
-    baseline_rows = list(csv.DictReader(baseline_path.open(encoding="utf-8", newline=""))) if baseline_path.is_file() else []
+    baseline_rows = read_csv(baseline_path) if baseline_path.is_file() else []
     unassigned_seed_ids: set[int] = set()
     next_visit_num = 1
     for base in baseline_rows:
@@ -442,7 +433,9 @@ def replay(config_path: str, video_path: str, output_dir: str | None = None) -> 
     for index, frame_record in enumerate(frames):
         ok, frame = capture.read()
         if not ok:
-            break
+            capture.release()
+            writer.release()
+            raise ValueError(f"Video {video} ended at frame {index}, but the track cache contains {len(frames)} frames.")
         now = index / fps
         detections = frame_record["tracks"]
         visible = {int(det["track_id"]): det for det in detections}
@@ -1051,7 +1044,7 @@ def replay(config_path: str, video_path: str, output_dir: str | None = None) -> 
                         cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 2, cv2.LINE_AA)
 
         # Bottom-right CCTV timestamp
-        ts_text = f"2026-10-26 14:22:{int(now):02d}   t={now:.1f}s / {len(frames)/fps:.1f}s"
+        ts_text = f"t={now:.1f}s / {len(frames)/fps:.1f}s"
         (tsw, tsh), _ = cv2.getTextSize(ts_text, cv2.FONT_HERSHEY_SIMPLEX, 0.42, 1)
         cv2.putText(frame, ts_text, (width - tsw - 16, height - 14),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.42, (200, 200, 200), 1, cv2.LINE_AA)
@@ -1124,11 +1117,11 @@ def replay(config_path: str, video_path: str, output_dir: str | None = None) -> 
     fields = ["visit_id", "visit_type", "track_id", "previous_track_ids", "queue_entry_time", "queue_exit_time", "queue_duration_seconds",
               "reached_service", "pending_start_time", "event_outcome", "abandonment_confirmed_time", "counter_arrival_time",
               "service_start", "served_time", "service_dwell_seconds", "service_confirmed", "service_end", "time_at_counter", "contact_type", "service_inferred", "cancelled", "cancelled_time", "pass_through_reason"]
-    _write_csv(output/"events_fixed.csv", rows, fields)
-    _write_csv(output/"counter_occupant_by_frame.csv", per_frame_occupants, ["frame_index", "time", "staff_track_id", "staff_count", "counter_occupant", "counter_occupant_track", "dwell_accumulator_seconds", "at_service_point_count"])
+    write_csv(output/"events_fixed.csv", fields, rows)
+    write_csv(output/"counter_occupant_by_frame.csv", ["frame_index", "time", "staff_track_id", "staff_count", "counter_occupant", "counter_occupant_track", "dwell_accumulator_seconds", "at_service_point_count"], per_frame_occupants)
 
     # Save requested source frames with ROI/foot/status annotations from fixed replay video.
-    fixed = cv2.VideoCapture(str(output/"annotated_fixed.mp4")); debug_dir = output/"debug_frames"; debug_dir.mkdir(exist_ok=True)
+    fixed = cv2.VideoCapture(str(annotated_path)); debug_dir = output/"debug_frames"; debug_dir.mkdir(exist_ok=True)
     for second in (9, 12, 14, 16, 22, 25, 28, 33, 36, 40, 44, 54, 55, 61):
         fixed.set(cv2.CAP_PROP_POS_MSEC, second*1000); ok, debug = fixed.read()
         if ok: cv2.imwrite(str(debug_dir/f"t_{second:02d}s.png"), debug)
@@ -1195,8 +1188,8 @@ def _print_evaluation(rows: list[dict[str, Any]], truth_path: Path, before_path:
     if not truth_path.is_file():
         print(f"Ground truth not found: {truth_path}")
         return
-    truth = list(csv.DictReader(truth_path.open(encoding="utf-8", newline="")))
-    before = {r["visit_id"]: r for r in csv.DictReader(before_path.open(encoding="utf-8", newline=""))} if before_path.is_file() else {}
+    truth = read_csv(truth_path)
+    before = {row["visit_id"]: row for row in read_csv(before_path)} if before_path.is_file() else {}
     if "visit_0009" not in before:
         unassigned_baseline = next((row for row in before.values() if row.get("visit_type") != "QUEUE"), None)
         if unassigned_baseline is not None:
@@ -1219,7 +1212,7 @@ def _print_evaluation(rows: list[dict[str, Any]], truth_path: Path, before_path:
         vid=item["visit_id"]; old=before.get(vid,{}); new=predicted.get(vid,{})
         comparison.append({"visit_id":vid,"ground_truth":"SERVED" if is_yes(item.get("really_served")) else "ABANDONED" if is_yes(item.get("really_left")) else "OTHER",
                            "before":old.get("event_outcome","MISSING"),"after":new.get("event_outcome","MISSING"),"frame_range":f"{item.get('start_time','')}-{item.get('end_time','')}"})
-    _write_csv(output/"before_after_by_visit.csv", comparison, ["visit_id","ground_truth","before","after","frame_range"])
+    write_csv(output/"before_after_by_visit.csv", ["visit_id", "ground_truth", "before", "after", "frame_range"], comparison)
     print("visit_id | ground_truth | before | after | frame_range")
     for r in comparison:
         print(f"{r['visit_id']} | {r['ground_truth']} | {r['before']} | {r['after']} | {r['frame_range']}")
@@ -1228,7 +1221,7 @@ def _print_evaluation(rows: list[dict[str, Any]], truth_path: Path, before_path:
 def main() -> None:
     """Run strict single-counter replay using cached detections only."""
     parser = argparse.ArgumentParser()
-    parser.add_argument("--config", default="config/queue_video.yaml")
+    parser.add_argument("--config", default="config/queue_video_fixed.json")
     parser.add_argument("--video", required=True)
     parser.add_argument("--output-dir")
     args = parser.parse_args()

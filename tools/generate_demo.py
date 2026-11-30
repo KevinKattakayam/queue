@@ -8,10 +8,15 @@ from queue_abandonment.config_loader import load_config
 def generate(config_path: str = "config/config.yaml") -> None:
     """Write a synthetic scene with a moving geometric person-like figure."""
     config = load_config(config_path)
-    destination = Path(config["video_source"]); fps = int(config["synthetic_fps"]); duration = int(config["synthetic_duration_seconds"])
+    destination = Path(config["video_source"])
+    fps = float(config["synthetic_fps"])
+    duration = float(config["synthetic_duration_seconds"])
     destination.parent.mkdir(parents=True, exist_ok=True)
     writer = cv2.VideoWriter(str(destination), cv2.VideoWriter_fourcc(*"mp4v"), fps, (640, 480))
-    for frame_index in range(fps * duration):
+    if not writer.isOpened():
+        writer.release()
+        raise RuntimeError(f"Could not open video writer for {destination}.")
+    for frame_index in range(max(1, round(fps * duration))):
         image = np.full((480, 640, 3), (85, 85, 85), dtype=np.uint8)
         cv2.rectangle(image, (30, 80), (400, 440), (55, 80, 55), -1)
         cv2.rectangle(image, (410, 140), (620, 400), (55, 55, 95), -1)

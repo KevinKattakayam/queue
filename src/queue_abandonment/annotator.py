@@ -2,6 +2,7 @@
 from typing import Any
 import cv2
 import numpy as np
+from .geometry import as_polygons
 from .state_machine import State
 
 PERSON_COLORS = {
@@ -19,14 +20,6 @@ PERSON_COLORS = {
     "ambiguous": (0, 190, 255),
 }
 ROI_COLORS = {"queue": (230, 210, 40), "service": (220, 70, 220), "staff_zone": (140, 140, 140)}
-
-def _polygons(value: list[Any]) -> list[list[list[int]]]:
-    """Normalize one polygon or multiple disjoint polygons for drawing."""
-    if not value:
-        return []
-    if len(value) >= 3 and isinstance(value[0], (list, tuple)) and len(value[0]) == 2 and all(isinstance(v, (int, float)) for v in value[0]):
-        return [value]
-    return list(value)
 
 def panel_text_fits(lines: list[str], panel_width: int, font_scale: float, thickness: int, padding: int) -> bool:
     """Check that every line fits inside a padded counter panel."""
@@ -211,18 +204,18 @@ class Annotator:
         for roi in self.rois:
             for name in ("queue", "service", "staff_zone"):
                 if name == "staff_zone" and not roi.get(name): continue
-                cv2.fillPoly(fill, [np.asarray(poly, dtype=np.int32) for poly in _polygons(roi[name])], ROI_COLORS[name])
+                cv2.fillPoly(fill, [np.asarray(poly, dtype=np.int32) for poly in as_polygons(roi[name])], ROI_COLORS[name])
         cv2.addWeighted(fill, 0.10, image, 0.90, 0, image)
         for roi in self.rois:
             for name in ("queue", "service", "staff_zone"):
                 if name == "staff_zone" and not roi.get(name): continue
                 roi_thickness = max(1, int(round(float(self.config.get("line_thickness", 2)) * 0.5 * scale)))
-                cv2.polylines(image, [np.asarray(poly, dtype=np.int32) for poly in _polygons(roi[name])], True, ROI_COLORS[name], roi_thickness)
+                cv2.polylines(image, [np.asarray(poly, dtype=np.int32) for poly in as_polygons(roi[name])], True, ROI_COLORS[name], roi_thickness)
             anchor = roi.get("service_anchor")
             if anchor:
                 cv2.drawMarker(image, tuple(map(int, anchor)), (255, 255, 255), cv2.MARKER_CROSS, 18, 2)
             if roi.get("staff_zone"):
-                first_staff_polygon = _polygons(roi["staff_zone"])[0]
+                first_staff_polygon = as_polygons(roi["staff_zone"])[0]
                 x, y = map(int, first_staff_polygon[0])
                 cv2.putText(image, "STAFF AREA", (x + 2, max(12, y - 3)), cv2.FONT_HERSHEY_SIMPLEX, 0.34 * scale, ROI_COLORS["staff_zone"], 1, cv2.LINE_AA)
 

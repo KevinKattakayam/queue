@@ -6,7 +6,7 @@ Statuses reflect the repository at the final cached replay. “Test” names ide
 |---|---|---|---|
 | Detect/track people with configured YOLO person class and ByteTrack/BoT-SORT | ALREADY DONE | `src/queue_abandonment/detector_tracker.py`, detector/tracker adapter | `tests/test_scenarios.py`; cached real clip replay |
 | Configurable queue and service ROIs; draw both with foot-point membership | ALREADY DONE | `config/queue_video_fixed.json`; `main.py` ROI helpers; `fixed_replay.py::_inside` | `test_staff_display_uses_box_bottom_in_each_frame`; saved overlays |
-| ROI selector saves selected polygons to config | ALREADY DONE | `src/queue_abandonment/roi_selector.py` | selector tests in `tests/test_scenarios.py` |
+| ROI selector saves selected polygons to config | ALREADY DONE | `src/queue_abandonment/roi_selector.py` | `test_roi_selector_preserves_other_pairs_and_json_format` |
 | Strict queue membership dwell/speed, smoothed foot, exit hysteresis | ALREADY DONE | `main.py::queue_join_eligible`, `queue_exit_elapsed`; `state_machine.py` | `test_join_requires_continuous_dwell_and_low_speed`; walker/exit scenarios |
 | Queue entry, wait duration, service reach and never abandon after service | ALREADY DONE | `state_machine.py`; `main.py::run`; `fixed_replay.py::replay` | scenario suite; final 7 SERVED/2 ABANDONED replay |
 | Grace period, cancellation on return, independent visits, one event per visit, six required states | ALREADY DONE | `src/queue_abandonment/state_machine.py` | `tests/test_state_machine.py`, `test_many_in_out_cycles_do_not_duplicate_confirmed_event`, per-person scenarios |
@@ -18,7 +18,7 @@ Statuses reflect the repository at the final cached replay. “Test” names ide
 | Strict video shows ROIs, tracks, states, countdown/alerts and totals panel | PARTLY | `fixed_replay.py::replay` renderer; `main.py` annotator | real annotated video and panel contact sheet; strict panel shows served/abandoned/pass totals, not every baseline panel metric |
 | CSV/JSON event logs include required queue outcome and timestamps | PARTLY | `event_logger.py`; `fixed_replay.py::replay` writes `events_fixed.csv` | real CSV inspected; strict CSV uses service_start/confirmed/end schema and does not emit a strict JSON companion |
 | State transition log and per-visit summary chart | ALREADY DONE | `event_logger.py`; `main.py::run` | real baseline outputs under `output/queue_video/` |
-| Eight assignment scenarios plus walker and de-duplication tests | ALREADY DONE | `tests/test_state_machine.py`, `test_scenarios.py`, `test_identity_recovery.py` | `.venv/bin/pytest -q`: 97 passed |
+| Eight assignment scenarios plus walker and de-duplication tests | ALREADY DONE | `tests/test_state_machine.py`, `test_scenarios.py`, `test_identity_recovery.py` | `python -m pytest -q` |
 | Ground truth template and precision/recall/agreement/service-time evaluation | PARTLY | `data/ground_truth.csv`; `evaluate.py` | evaluator output: abandonment P/R=1.000; served agreement=1.000; service-time error pending because labels are blank |
 | Run/setup/config/docs/limitations and extension guide | ALREADY DONE | `README.md`, `docs/*.md`, `config_loader.py` | docs and config validation tests; `docs/RESULTS.md` has reproduction command |
 | Startup errors, pinned dependencies, deterministic seed, metadata-derived fps/size | ALREADY DONE | `main.py`, `config_loader.py`, `requirements.txt` | config/startup scenario tests; real replay uses video metadata |

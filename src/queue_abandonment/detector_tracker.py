@@ -29,10 +29,10 @@ class DetectorTracker:
         """Return person boxes, IDs, confidence, and bottom-center foot point."""
         results = self.model.track(frame, persist=True, tracker=self.tracker, classes=[0], conf=self.confidence, imgsz=self.image_size, device=self.device, verbose=False)
         output = []
-        if not results or results[0].boxes is None:
+        if not results or results[0].boxes is None or results[0].boxes.id is None:
             return output
         boxes = results[0].boxes
         for index, raw in enumerate(boxes.xyxy.cpu().tolist()):
-            track_id = int(boxes.id[index].item()) if boxes.id is not None else index
+            track_id = int(boxes.id[index].item())
             output.append({"track_id": track_id, "box": [int(value) for value in raw], "foot": ((raw[0] + raw[2]) / 2, raw[3]), "confidence": float(boxes.conf[index].item())})
         return output

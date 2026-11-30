@@ -75,7 +75,7 @@ reassociate_distance_px: 80.0
 frame_edge_margin_px: 30
 trajectory_smoothing_window: 5
 evaluation_tolerance_seconds: 3.0
-ground_truth_path: data/ground_truth_highres.csv
+ground_truth_path: output/queue_video_highres/ground_truth.csv
 alert_seconds: 2.0
 font_scale: 0.55
 line_thickness: 2

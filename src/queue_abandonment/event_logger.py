@@ -3,30 +3,40 @@ import csv
 import json
 from pathlib import Path
 from typing import Any
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 
 EVENT_FIELDS = ["visit_id", "visit_type", "track_id", "previous_track_ids", "queue_entry_time", "queue_entry_estimated", "counter_arrival_time", "served_time", "counter_leave_time", "time_at_counter_seconds", "contact_type", "service_inferred", "queue_exit_time", "queue_duration_seconds", "reached_service", "cancelled", "pending_start_time", "event_outcome", "abandonment_confirmed_time"]
 TRANSITION_FIELDS = ["timestamp", "visit_id", "old_state", "new_state", "reason"]
 
+def read_csv(path: Path) -> list[dict[str, str]]:
+    """Read CSV rows while keeping the file open only during parsing."""
+    with path.open(encoding="utf-8", newline="") as file:
+        return list(csv.DictReader(file))
+
+def write_csv(path: Path, fieldnames: list[str], rows: list[dict[str, Any]]) -> None:
+    """Write a CSV with a fixed column order."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="") as file:
+        writer = csv.DictWriter(file, fieldnames=fieldnames)
+        writer.writeheader()
+        writer.writerows(rows)
+
 def write_outputs(output_dir: str | Path, rows: list[dict[str, Any]], transitions: list[dict[str, Any]]) -> None:
     """Write all event and transition output files using shared schemas."""
     destination = Path(output_dir)
-    destination.mkdir(parents=True, exist_ok=True)
     normalized = [{**row, "previous_track_ids": json.dumps(row.get("previous_track_ids", []))} for row in rows]
-    with (destination / "events.csv").open("w", newline="", encoding="utf-8") as file:
-        writer = csv.DictWriter(file, fieldnames=EVENT_FIELDS)
-        writer.writeheader(); writer.writerows(normalized)
+    write_csv(destination / "events.csv", EVENT_FIELDS, normalized)
     (destination / "events.json").write_text(json.dumps(rows, indent=2), encoding="utf-8")
-    with (destination / "transitions.csv").open("w", newline="", encoding="utf-8") as file:
-        writer = csv.DictWriter(file, fieldnames=TRANSITION_FIELDS)
-        writer.writeheader(); writer.writerows(sorted(transitions, key=lambda row: float(row["timestamp"])))
+    write_csv(destination / "transitions.csv", TRANSITION_FIELDS, sorted(transitions, key=lambda row: float(row["timestamp"])))
 
 def write_summary_chart(output_dir: str | Path, rows: list[dict[str, Any]], video_end_seconds: float) -> None:
     """Draw one timeline row per visit and save the required report image."""
+    from matplotlib.backends.backend_agg import FigureCanvasAgg
+    from matplotlib.figure import Figure
+
     destination = Path(output_dir); destination.mkdir(parents=True, exist_ok=True)
-    figure, axis = plt.subplots(figsize=(10, max(3, 0.55 * len(rows) + 1)))
+    figure = Figure(figsize=(10, max(3, 0.55 * len(rows) + 1)))
+    FigureCanvasAgg(figure)
+    axis = figure.subplots()
     for index, row in enumerate(rows):
         start = float(row["queue_entry_time"] or 0)
         exit_time = float(row["queue_exit_time"] if row["queue_exit_time"] is not None else start + row["queue_duration_seconds"])
@@ -43,4 +53,4 @@ def write_summary_chart(output_dir: str | Path, rows: list[dict[str, Any]], vide
     if rows:
         axis.legend(loc="best", fontsize=8)
     figure.tight_layout()
-    figure.savefig(destination / "summary_report.png", dpi=140); plt.close(figure)
+    figure.savefig(destination / "summary_report.png", dpi=140)

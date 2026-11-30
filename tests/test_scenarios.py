@@ -377,6 +377,29 @@ def test_evaluation_compares_track_oriented_ground_truth(tmp_path):
     assert (result["true_positives"], result["false_positives"], result["false_negatives"]) == (1, 1, 1)
     assert any(item["track_id"] == "6" and item["field"] == "really_served" for item in result["mismatches"])
 
+def test_evaluation_matches_reused_track_ids_to_separate_visits(tmp_path):
+    events = tmp_path / "events.csv"
+    events.write_text(
+        "visit_id,track_id,queue_entry_time,event_outcome,served_time\n"
+        "v1,7,1,SERVED,3\n"
+        "v2,7,10,ABANDONED,\n"
+        "duplicate,7,25,SERVED,27\n"
+    )
+    truth = tmp_path / "truth.csv"
+    truth.write_text(
+        "visit_id,track_id,start_time,really_served,really_left,service_start_time\n"
+        "v1,7,1,y,n,3.5\n"
+        "v2,7,10,n,y,\n"
+    )
+
+    result = evaluate(str(events), str(truth))
+
+    assert result["served_agreement"] == {
+        "true_positives": 1, "false_positives": 1, "false_negatives": 0, "agreement": 1.0,
+    }
+    assert result["service_completion_agreement"] == 1.0
+    assert result["service_time_error"]["errors_seconds"] == [0.5]
+
 def test_two_people_joining_together_get_separate_visits():
     """Concurrent queue members receive independent visit IDs."""
     machine = VisitMachine(3)

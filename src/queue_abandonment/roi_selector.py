@@ -1,20 +1,17 @@
 """Interactive queue and service polygon selector."""
 import argparse
+import json
 from pathlib import Path
 from typing import Any
 import cv2
 import numpy as np
 import yaml
 
-REMINDER = "Draw ROIs on the floor where feet will be."
+from .annotator import ROI_COLORS
+from .config_loader import validate_rois
+from .geometry import as_polygons
 
-def _polygons(value: list[Any]) -> list[list[list[int]]]:
-    """Accept a single polygon or a list of separate staff-area polygons."""
-    if not value:
-        return []
-    if len(value) >= 3 and isinstance(value[0], (list, tuple)) and len(value[0]) == 2 and all(isinstance(v, (int, float)) for v in value[0]):
-        return [value]
-    return list(value)
+REMINDER = "Draw ROIs on the floor where feet will be."
 
 def save_roi_preview(video: str, config_path: str, output_path: str = "output/roi_preview.png") -> Path:
     """Draw configured queue and service polygons over the video's first frame."""
@@ -23,12 +20,15 @@ def save_roi_preview(video: str, config_path: str, output_path: str = "output/ro
     if not ok:
         raise ValueError(f"Cannot read first frame from {video}.")
     config: dict[str, Any] = yaml.safe_load(Path(config_path).read_text(encoding="utf-8"))
+    height, width = frame.shape[:2]
+    validate_rois(config, (width, height))
     preview = frame.copy()
     for roi in config["queue_rois"]:
-        for key, color, label in (("queue", (230, 210, 40), "QUEUE"), ("service", (220, 70, 220), "SERVICE"), ("staff_zone", (140, 140, 140), "STAFF AREA")):
-            if key == "staff_zone" and not roi.get(key):
+        for key, label in (("queue", "QUEUE"), ("service", "SERVICE"), ("staff_zone", "STAFF AREA")):
+            polygons = [np.asarray(polygon, dtype=np.int32) for polygon in as_polygons(roi.get(key, []))]
+            if not polygons:
                 continue
-            polygons = [np.asarray(polygon, dtype=np.int32) for polygon in _polygons(roi[key])]
+            color = ROI_COLORS[key]
             cv2.polylines(preview, polygons, True, color, 2)
             x, y = polygons[0][0]
             cv2.putText(preview, label, (int(x), max(22, int(y) - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.7, color, 2, cv2.LINE_AA)
@@ -51,8 +51,8 @@ def select_rois(video: str, config_path: str) -> Path:
     height, width = frame.shape[:2]
     selected: dict[str, list[list[int]]] = {}
     selected_anchor: list[int] = []
-    for key, label, color in (("queue", "Queue ROI", (230, 210, 40)), ("service", "Service ROI", (220, 70, 220)),
-                              ("staff_zone", "Staff area", (140, 140, 140))):
+    for key, label in (("queue", "Queue ROI"), ("service", "Service ROI"), ("staff_zone", "Staff area")):
+        color = ROI_COLORS[key]
         points: list[tuple[int, int]] = []
         window = f"{label}: click >=3 points, press Enter to save"
         def click(event: int, x: int, y: int, flags: int, params: Any) -> None:
@@ -64,8 +64,7 @@ def select_rois(video: str, config_path: str) -> Path:
         while True:
             display = frame.copy()
             for old_key, old_points in selected.items():
-                old_color = {"queue": (230, 210, 40), "service": (220, 70, 220), "staff_zone": (140, 140, 140)}[old_key]
-                cv2.polylines(display, [np.asarray(old_points, dtype=np.int32)], True, old_color, 2)
+                cv2.polylines(display, [np.asarray(old_points, dtype=np.int32)], True, ROI_COLORS[old_key], 2)
             if len(points) >= 2:
                 cv2.polylines(display, [np.asarray(points, dtype=np.int32)], len(points) >= 3, color, 2)
             for point in points:
@@ -91,8 +90,7 @@ def select_rois(video: str, config_path: str) -> Path:
     while True:
         display = frame.copy()
         for key, points in selected.items():
-            color = {"queue": (230, 210, 40), "service": (220, 70, 220), "staff_zone": (140, 140, 140)}[key]
-            cv2.polylines(display, [np.asarray(points, dtype=np.int32)], True, color, 2)
+            cv2.polylines(display, [np.asarray(points, dtype=np.int32)], True, ROI_COLORS[key], 2)
         if selected_anchor:
             cv2.drawMarker(display, tuple(selected_anchor), (255, 255, 255), cv2.MARKER_CROSS, 20, 3)
         cv2.putText(display, "Click one service standing point, press Enter", (20, 35), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (20, 20, 20), 4, cv2.LINE_AA)
@@ -102,10 +100,14 @@ def select_rois(video: str, config_path: str) -> Path:
         if keycode == 27:
             cv2.destroyAllWindows(); raise ValueError("Service-anchor selection cancelled.")
     cv2.destroyWindow(window)
-    for roi in config["queue_rois"]:
-        roi.update(selected)
-        roi["service_anchor"] = selected_anchor
-    Path(config_path).write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+    x, y = selected_anchor
+    if not (0 <= x < width and 0 <= y < height):
+        raise ValueError(f"Service anchor is outside the {width}x{height} frame.")
+    config["queue_rois"][0].update(selected, service_anchor=selected_anchor)
+    validate_rois(config, (width, height))
+    target = Path(config_path)
+    serialized = json.dumps(config, indent=2) + "\n" if target.suffix.lower() == ".json" else yaml.safe_dump(config, sort_keys=False)
+    target.write_text(serialized, encoding="utf-8")
     return save_roi_preview(video, config_path)
 
 def main() -> None:
